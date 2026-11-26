@@ -5,7 +5,7 @@
 [![IEEE Paper](https://img.shields.io/badge/IEEE-Research%20Paper-green.svg)](Fast_CAR_IEEE_Conference_Paper.pdf)
 [![Whitepaper](https://img.shields.io/badge/Whitepaper-5--Page%20Report-blueviolet.svg)](Fast_CAR_Technical_Whitepaper.pdf)
 
-**Fast-CAR** is an extensible research testbed and physical operating system page buffer pool engine. It reproduces and extends the landmark FAST '04 **CAR (Clock with Adaptive Replacement)** and **CART (Temporal Filtering)** algorithms, and integrates modern advanced eviction algorithms including **Clock2Q+** (PVLDB 2026), **S3-FIFO** (SOSP 2023), and **SIEVE** (NSDI 2024), alongside classical **ARC**, **Second-Chance CLOCK**, and **LRU** baselines.
+**Fast-CAR** is an extensible academic research testbed and physical operating system page buffer pool engine. It reproduces and extends the landmark FAST '04 **CAR (Clock with Adaptive Replacement)** and **CART (Temporal Filtering)** algorithms, and integrates modern advanced eviction algorithms including **Clock2Q+** (PVLDB 2026), **S3-FIFO** (SOSP 2023), and **SIEVE** (NSDI 2024), alongside classical **ARC**, **Second-Chance CLOCK**, and **LRU** baselines.
 
 In addition to trace-driven algorithmic simulation, Fast-CAR provides a **real 4KB physical OS page buffer cache (`OSBlockCache`)** backed by disk images with dirty-page writebacks and `os.fsync()` persistence, an automated **host OS memory pressure governance engine** (`psutil`), and streaming industrial storage trace parsers (SNIA IOTTA MSR Cambridge & LibCacheSim).
 
@@ -28,97 +28,70 @@ The repository includes publication-grade documentation:
 
 ---
 
-## 1. Key Features
+## 1. Supported Page Replacement Algorithms
 
-* **Zero-Movement $O(1)$ Lock-Free Hit Path:** Replaces linked-list pointer updates with in-place atomic reference bit toggles in circular clocks, delivering **$1.92\times$ to $2.22\times$ higher multi-threaded throughput** over locked LRU.
-* **Scan Resistance:** Matches ARC's scan immunity under sequential scans (**44.56% hit ratio vs. 34.11% for LRU**) while avoiding doubly-linked list lock contention.
-* **Metadata Correlation Window:** Implements Clock2Q+'s sliding correlation window ($W_{\text{corr}}$) to suppress premature promotion of short-lived intra-operation metadata bursts (e.g. vSAN directory and B-tree traversals).
-* **Physical OS Block Buffer Engine (`os_engine/`):** Allocates real 4096-byte memory buffers, interacts with disk via direct POSIX/Win32 file descriptors (`os.open`, `os.lseek`, `os.read`, `os.write`), prioritizes clean-over-dirty evictions, and enforces durability via `os.fsync()`.
-* **Dynamic Memory Pressure Elasticity:** Continuously monitors host RAM via `psutil`; automatically contracts buffer capacity by 25% under high memory pressure ($\ge 85\%$) and expands during idle phases ($\le 65\%$).
-* **Industrial Trace Streaming:** Streams multi-gigabyte block traces from SNIA IOTTA (MSR Cambridge enterprise storage) and LibCacheSim formats with automated format detection.
-* **Interactive Visualization:** Streamlit-powered dashboard (`streamlit_app.py`) for step-by-step queue replay, reference bit inspection, and live latency visualization.
+Fast-CAR implements eight distinct replacement algorithms within a unified object-oriented interface (`CachePolicy`):
+
+| Algorithm | Module | Mechanism & Queue Structure | Key Strengths |
+| :--- | :--- | :--- | :--- |
+| **CAR** | `cache_simulator/car.py` | Dual circular clocks ($T_1, T_2$), ghost histories ($B_1, B_2$), adaptive target $p$ | Scan resistance, dynamic self-tuning, $O(1)$ lock-free hit path |
+| **CART** | `cache_simulator/cart.py` | CAR clocks with $S$ (short) and $L$ (long) temporal filter bits | Filters transient bursts from durable working sets |
+| **Clock2Q+** | `cache_simulator/clock2q.py` | Small FIFO ($10\%$), Main Clock ($90\%$), Ghost ($50\%$), and correlation window $W_{\text{corr}}$ | Designed for VMware vSAN; suppresses intra-burst metadata promotions |
+| **S3-FIFO** | `cache_simulator/s3fifo.py` | Small, Main, and Ghost FIFO queues with 2-bit frequency counters | Ultra-low overhead, robust scan resistance without complex sorting |
+| **SIEVE** | `cache_simulator/sieve.py` | Single FIFO queue with lazy-promotion eviction hand | Minimalistic $O(1)$ eviction hand, zero ghost overhead |
+| **ARC** | `cache_simulator/arc.py` | Dual LRU lists ($L_1, L_2$) and ghost histories ($B_1, B_2$) | Classic adaptive baseline; near-optimal hit ratios |
+| **CLOCK** | `cache_simulator/clock.py` | Single circular buffer with second-chance reference bit | Classical low-metadata recency baseline |
+| **LRU** | `cache_simulator/lru.py` | Doubly-linked list with MRU head reorganization on every hit | Industry-standard recency baseline |
 
 ---
 
-## 2. Project File Structure
+## 2. Step-by-Step Project Replication Guide
 
-```text
-Fast-CAR/
-├── cache_simulator/                 Cache replacement policies & workload generators
-│   ├── __init__.py                  Public package imports and policy exports
-│   ├── base.py                      Abstract CachePolicy interface and telemetry
-│   ├── car.py                       CAR policy with adaptive target p learning
-│   ├── cart.py                      CART policy with S/L temporal filter bits
-│   ├── clock2q.py                   Clock2Q+ policy with correlation window W_corr
-│   ├── s3fifo.py                    S3-FIFO with Small, Main, and Ghost queues
-│   ├── sieve.py                     SIEVE lazy-promotion single-queue FIFO eviction
-│   ├── arc.py                       Adaptive Replacement Cache (ARC) baseline
-│   ├── clock.py                     Second-Chance CLOCK baseline
-│   ├── lru.py                       Least Recently Used (LRU) baseline
-│   ├── workloads.py                 Synthetic workload generators (Zipf, Scan, Correlated)
-│   └── traces.py                    SNIA IOTTA MSR Cambridge & LibCacheSim trace parsers
-├── os_engine/                       Real OS page buffer cache & memory pressure
-│   ├── __init__.py                  OS engine exports and PAGE_SIZE (4096 bytes)
-│   ├── block_cache.py               Physical 4KB buffer cache, dirty tracking, and fsync
-│   └── memory_pressure.py           Host OS RAM monitor & MemoryPressureAdapter (psutil)
-├── tests/                           Comprehensive unit & integration test suites
-│   ├── test_algorithms.py           Algorithm correctness, queue invariants (I1-I4), and scans
-│   ├── test_os_engine.py            Physical block I/O, dirty writebacks, fsync, and traces
-│   └── test_dashboard_simulation.py Dashboard helper and trace replay tests
-├── results/                         Output folder for benchmark plots
-│   ├── hit_ratio_comparison.png     Hit-ratio curves across workloads & capacities
-│   ├── adaptation_parameter_p.png   CAR adaptive target p telemetry (FAST '04 Fig. 6)
-│   └── concurrency_throughput.png   Multi-threaded throughput scaling (CAR vs. LRU)
-├── run_simulation.py                Main comparative benchmark across 7 policies
-├── run_concurrency_benchmark.py     Multi-threaded concurrency throughput benchmark
-├── run_adaptation_analysis.py       CAR dynamic target p adaptation experiment
-├── dashboard_simulation.py          Replay engine and trace parsing helpers
-├── streamlit_app.py                 Interactive policy explorer and visualizer
-├── generate_ieee_pdf.py             Headless compiler for IEEE Conference PDF
-├── generate_pdf.py                  Headless compiler for Systems Whitepaper PDF
-├── fast_car_ieee_paper.html         Two-column IEEE HTML print layout
-├── fast_car_whitepaper.html         Systems whitepaper HTML print layout
-├── Fast_CAR_IEEE_Conference_Paper.pdf Official 4-page IEEE Conference Paper
-├── Fast_CAR_Technical_Whitepaper.pdf Official 5-page Technical Whitepaper
-├── IEEE_RESEARCH_PAPER_FAST_CAR.md  Full Markdown text of IEEE research paper
-├── FAST_CAR_TECHNICAL_WHITEPAPER.md Full Markdown text of technical whitepaper
-├── PROJECT_TECHNICAL_REPORT.md      Detailed technical report
-├── requirements.txt                 External Python dependencies
-├── .gitignore                       Excludes build files, virtual environments, and caches
-└── README.md                        Project guide and status documentation
+Follow this guide to clone, set up, and replicate all experiments from scratch on **Windows, macOS, or Linux**.
+
+### Step 1: Prerequisites
+* **Git** installed ([git-scm.com](https://git-scm.com/))
+* **Python 3.10** or later ([python.org](https://www.python.org/downloads/))
+
+Verify your Python installation:
+```bash
+python --version   # Should report Python 3.10.x or higher
 ```
 
----
-
-## 3. Installation & Setup
-
-Install Git and **Python 3.10** or later, then clone the repository:
-
+### Step 2: Clone the Repository
 ```bash
 git clone https://github.com/pranav-illendula/Fast-CAR.git
 cd Fast-CAR
 ```
 
-### Windows (PowerShell)
+### Step 3: Create Virtual Environment & Install `requirements.txt`
+
+#### On Windows (PowerShell):
 ```powershell
-# 1. Create virtual environment (if not already present):
+# 1. Create virtual environment
 python -m venv .venv
 
-# 2. Activate virtual environment (if PowerShell execution policy allows):
+# 2. Activate virtual environment (if PowerShell execution policy permits)
 .\.venv\Scripts\Activate.ps1
 
-# 3. Upgrade pip and install dependencies:
+# 3. Upgrade pip and install all dependencies
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-> **Note on Windows:** If `py` is not recognized, use `python`. If PowerShell blocks script activation (`Activate.ps1`), you do not need to activate—simply invoke the virtual environment's interpreter directly:
-> ```powershell
-> .\.venv\Scripts\python.exe run_simulation.py
-> .\.venv\Scripts\python.exe -m streamlit run streamlit_app.py
-> ```
+> **Windows Troubleshooting:**
+> * If `py` is not recognized, use `python`.
+> * If PowerShell blocks script activation with an `Execution_Policy` error, you can either enable execution for the session:
+>   ```powershell
+>   Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+>   .\.venv\Scripts\Activate.ps1
+>   ```
+> * Or simply bypass activation and run commands directly via the virtual environment interpreter:
+>   ```powershell
+>   .\.venv\Scripts\python.exe run_simulation.py
+>   ```
 
-### macOS / Linux
+#### On macOS / Linux:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -128,71 +101,151 @@ pip install -r requirements.txt
 
 ---
 
-## 4. Running Benchmarks & Experiments
-
-### A. Run Full Test Suite
-Verify algorithmic correctness, queue invariants ($I_1$–$I_4$), scan resistance, physical 4KB file persistence, and memory pressure resizing:
+### Step 4: Run the Full Test Suite
+Verify that all algorithms, invariants ($I_1$–$I_4$), second-chance promotions, ghost re-admissions, physical 4KB file persistence, and memory pressure elasticity pass:
 ```bash
 python -m unittest tests.test_algorithms tests.test_os_engine -v
 ```
+*(All 15+ test cases should report `OK`)*
 
-### B. Main Policy Comparison Benchmark
-Evaluates **LRU, CLOCK, ARC, CAR, CART, S3-FIFO, and Clock2Q+** across multiple capacities on:
-* **Zipfian Workload:** Skewed power-law distribution ($\alpha = 0.9, N = 30,000$).
-* **Scan-Polluted Workload:** Hot working set interrupted by sequential cold scans ($N = 16,500$).
-* **Correlated Metadata References:** Clustered intra-operation access bursts ($N = 30,000$).
+---
+
+### Step 5: Run the Main 7-Policy Benchmark
+Compare **LRU, CLOCK, ARC, CAR, CART, S3-FIFO, and Clock2Q+** on:
+1. **Zipfian Workload:** Power-law skew ($\alpha = 0.9, 30,000$ requests, capacities 32 to 1024).
+2. **Scan Vulnerability Workload:** Hot working set ($W=128$) interrupted by sequential scans ($S=600$).
+3. **Correlated Metadata Workload:** Bursts spanning related page clusters ($30,000$ requests).
 
 ```bash
 python run_simulation.py
 ```
-*Generates console hit/miss comparison tables and updates `results/hit_ratio_comparison.png`.*
+*Outputs hit/miss percentages to the terminal and writes comparative curves to `results/hit_ratio_comparison.png`.*
 
-### C. Multi-Threaded Concurrency Benchmark
-Measures lock contention and throughput scaling between `ConcurrentCAR` (atomic hit updates) and `ConcurrentLRU` (serialized mutex):
+---
+
+### Step 6: Run Concurrency & Dynamic Adaptation Experiments
+
+#### A. Multi-Threaded Concurrency Benchmark
+Quantifies the throughput speedup of CAR's lock-free atomic bit checks versus LRU's global mutex serialization across 1, 2, 4, and 8 threads:
 ```bash
 python run_concurrency_benchmark.py
 ```
-*Outputs operations/sec across 1, 2, 4, and 8 threads and writes `results/concurrency_throughput.png`.*
+*Outputs ops/sec and speedup table, and updates `results/concurrency_throughput.png`.*
 
-### D. Dynamic Target Adaptation Analysis
-Reproduces Figure 6 of the FAST '04 paper [4], showing CAR's target parameter $p$ dynamically adjusting between recency ($T_1$) and frequency ($T_2$) under abrupt workload phase shifts:
+#### B. Dynamic Target Adaptation Analysis
+Reproduces Figure 6 of the original FAST '04 paper [4], showing CAR's target parameter $p$ dynamically self-tuning between recency ($T_1$) and frequency ($T_2$) under abrupt phase shifts:
 ```bash
 python run_adaptation_analysis.py
 ```
-*Writes `results/adaptation_parameter_p.png`.*
+*Outputs adaptation telemetry and saves `results/adaptation_parameter_p.png`.*
 
-### E. Launch Interactive Streamlit Dashboard
-Explore queue internals, step-by-step replaying, ghost entries, and live Plotly charts:
+---
+
+### Step 7: Launch the Interactive Web Dashboard
+Run the Streamlit-based **Cache Policy Playground** to visually inspect queue states, step through access streams, and analyze live latency:
 ```bash
 streamlit run streamlit_app.py
 ```
+*Automatically opens in your browser at `http://localhost:8501`.*
 
-### F. Recompile Publication PDFs
-Re-render the publication-grade PDFs via headless Microsoft Edge:
+---
+
+### Step 8: Recompile Publication PDFs
+To recompile the official academic publications using headless Microsoft Edge:
 ```bash
-python generate_ieee_pdf.py       # Rebuilds Fast_CAR_IEEE_Conference_Paper.pdf
-python generate_pdf.py            # Rebuilds Fast_CAR_Technical_Whitepaper.pdf
+python generate_ieee_pdf.py       # Recompiles Fast_CAR_IEEE_Conference_Paper.pdf
+python generate_pdf.py            # Recompiles Fast_CAR_Technical_Whitepaper.pdf
 ```
 
 ---
 
-## 5. Empirical Benchmark Results
+## 3. Programmatic Usage (Python API)
 
-### A. Hit Ratio Comparison Across Workloads
+You can import and evaluate any policy directly in your own Python scripts:
+
+### Example 1: Evaluating Cache Policies
+```python
+from cache_simulator import CARCache, Clock2QCache, S3FIFOCache, SIEVECache
+from cache_simulator.workloads import zipfian_workload
+
+# Generate a synthetic Zipfian trace
+requests = zipfian_workload(num_requests=10000, num_pages=500, alpha=0.9, seed=42)
+
+# Initialize any replacement policy with a given capacity
+car = CARCache(capacity=64)
+clock2q = Clock2QCache(capacity=64)
+sieve = SIEVECache(capacity=64)
+
+for page_id in requests:
+    car.access(page_id)
+    clock2q.access(page_id)
+    sieve.access(page_id)
+
+print(f"CAR Hit Ratio:     {car.hit_ratio:.2f}% (Hits: {car.hits}, Misses: {car.misses})")
+print(f"Clock2Q+ Hit Ratio:{clock2q.hit_ratio:.2f}% (Hits: {clock2q.hits}, Misses: {clock2q.misses})")
+print(f"SIEVE Hit Ratio:   {sieve.hit_ratio:.2f}% (Hits: {sieve.hits}, Misses: {sieve.misses})")
+```
+
+### Example 2: Physical 4KB OS Page Buffer Pool
+```python
+from os_engine import OSBlockCache, PAGE_SIZE
+
+# Initialize a thread-safe 4KB page buffer pool backed by a physical disk file
+with OSBlockCache("disk.img", capacity_pages=32, policy_name="Clock2Q+") as cache:
+    # Write a 4KB block (marks frame dirty in RAM)
+    payload = b"X" * PAGE_SIZE
+    cache.write_block(block_id=0, data=payload)
+    
+    # Read block from memory or disk
+    data = cache.read_block(block_id=0)
+    assert data == payload
+
+    # Telemetry
+    stats = cache.telemetry()
+    print(f"Resident Pages: {stats['resident_pages']}, Disk Writes: {stats['disk_writes']}, fsync: {stats['fsync_calls']}")
+```
+
+### Example 3: Streaming Industrial Storage Traces
+```python
+from cache_simulator.traces import stream_industrial_trace
+from cache_simulator import CARCache
+
+trace_lines = [
+    "Timestamp,Hostname,DiskNumber,Type,Offset,Size,ResponseTime",
+    "128166372002016582,usr,0,Read,8192,8192,15",
+    "128166372002020000,usr,0,Write,16384,4096,22"
+]
+
+cache = CARCache(capacity=100)
+for req in stream_industrial_trace(trace_lines, trace_format="msr"):
+    cache.access(req.block_id)
+
+print(f"Industrial Trace Hit Ratio: {cache.hit_ratio:.2f}%")
+```
+
+---
+
+## 4. Empirical Benchmark Measurements
+
+Exact empirical results obtained from `run_simulation.py` and `run_concurrency_benchmark.py`:
+
+### A. Hit Ratio (%) Across Workloads and Cache Capacities
 
 | Workload | Capacity ($C$) | LRU | CLOCK | ARC | CAR | CART | S3-FIFO | Clock2Q+ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Zipfian ($\alpha=0.9$)** | 32 | 95.99% | 96.20% | 96.58% | 96.71% | 96.76% | **96.84%** | 96.78% |
 | **Zipfian ($\alpha=0.9$)** | 64 | 97.77% | 97.86% | 98.08% | **98.14%** | 98.13% | 98.11% | 98.06% |
+| **Zipfian ($\alpha=0.9$)** | 128 | 98.67% | 98.75% | 98.83% | 98.83% | **98.84%** | 98.83% | 98.59% |
 | **Scan Pollution** | 64 | 21.46% | 21.53% | 23.04% | **23.30%** | 23.17% | 23.02% | 23.06% |
 | **Scan Pollution** | 128 | 34.11% | 34.11% | **44.56%** | **44.56%** | **44.56%** | 43.62% | 43.10% |
+| **Scan Pollution** | 256 | 34.11% | 34.11% | **44.63%** | **44.63%** | **44.63%** | **44.63%** | 43.17% |
 | **Correlated Bursts** | 128 | 65.96% | 65.94% | **66.05%** | 65.97% | 66.03% | 65.94% | 65.61% |
 | **Correlated Bursts** | 512 | 72.61% | 72.58% | 72.63% | 72.69% | **72.96%** | 72.63% | 71.75% |
 
-* **Scan Immunity:** At $C=128$ (matching the hot working set), LRU collapses to **34.11%**, while CAR and ARC achieve **44.56%** (+10.45% absolute gain).
+* **Scan Immunity:** At $C=128$ (matching the working set size), LRU collapses to **34.11%**, while CAR and ARC achieve **44.56%** (+10.45% absolute gain).
 * **Correlation Isolation:** CART and Clock2Q+ effectively isolate transient metadata bursts, preserving main cache durability.
 
-### B. Multi-Threaded Concurrency Throughput (ops/sec)
+### B. Multi-Threaded Concurrency Throughput (Operations/Sec)
 
 | Worker Threads | Concurrent LRU | Concurrent CAR | CAR Speedup Factor |
 | :---: | :---: | :---: | :---: |
@@ -203,21 +256,59 @@ python generate_pdf.py            # Rebuilds Fast_CAR_Technical_Whitepaper.pdf
 
 ---
 
-## 6. Mathematical Invariants Enforced
+## 5. Mathematical Invariants & Verification
 
-Fast-CAR maintains four strict invariants at all times during simulation:
+Fast-CAR rigorously maintains five core invariants at all times during simulation:
 1. **Resident Capacity Bound:** $|T_1| + |T_2| \le C$ (or $|\text{Small}| + |\text{Main}| \le C$)
 2. **Recency History Bound:** $|T_1| + |B_1| \le C$
 3. **Frequency History Bound:** $|T_2| + |B_2| \le 2C$
-4. **Total Directory Quota:** $|T_1| + |T_2| + |B_1| + |B_2| \le 2C$
+4. **Total Directory Bound:** $|T_1| + |T_2| + |B_1| + |B_2| \le 2C$
 5. **Disjoint Partition Property:** $(T_1 \cup T_2) \cap (B_1 \cup B_2) = \emptyset$
 
 ---
 
-## 7. Scope & Engineering Notes
+## 6. Project Architecture & File Directory
 
-* **Simulation vs. Physical Engine:** Pure cache policy benchmarking (`run_simulation.py`) operates over abstract page IDs for maximum throughput. In contrast, `OSBlockCache` allocates real 4KB byte buffers, tracks dirty states, and issues physical disk I/O with `os.fsync()`.
-* **Locking Models:** The concurrency benchmark models the lock acquisition behavior of read-hit atomic bit testing versus global mutex serialization; it demonstrates multi-core scaling in Python without requiring kernel-level drivers.
+```text
+Fast-CAR/
+├── cache_simulator/                 Core replacement algorithms & trace readers
+│   ├── base.py                      Abstract CachePolicy base class & statistics
+│   ├── car.py                       CAR policy with adaptive target p learning
+│   ├── cart.py                      CART policy with S/L temporal filter bits
+│   ├── clock2q.py                   Clock2Q+ policy with correlation window W_corr
+│   ├── s3fifo.py                    S3-FIFO with Small, Main, and Ghost queues
+│   ├── sieve.py                     SIEVE lazy-promotion single-queue FIFO
+│   ├── arc.py                       Adaptive Replacement Cache (ARC) baseline
+│   ├── clock.py                     Second-Chance CLOCK baseline
+│   ├── lru.py                       Least Recently Used (LRU) baseline
+│   ├── workloads.py                 Zipfian, scan, and correlated workload generators
+│   └── traces.py                    SNIA IOTTA MSR & LibCacheSim trace streaming
+├── os_engine/                       Real OS block buffer cache & memory pressure
+│   ├── block_cache.py               Physical 4KB buffer cache, dirty tracking, and fsync
+│   └── memory_pressure.py           Host OS RAM monitor & MemoryPressureAdapter (psutil)
+├── tests/                           Comprehensive unit & integration test suites
+│   ├── test_algorithms.py           Algorithm correctness, queue invariants (I1-I4), and scans
+│   ├── test_os_engine.py            Physical block I/O, dirty writebacks, fsync, and traces
+│   └── test_dashboard_simulation.py Dashboard helper and trace replay tests
+├── results/                         Output directory for generated plots
+│   ├── hit_ratio_comparison.png     Hit-ratio curves across workloads & capacities
+│   ├── adaptation_parameter_p.png   CAR adaptive target p telemetry (FAST '04 Fig. 6)
+│   └── concurrency_throughput.png   Multi-threaded throughput scaling (CAR vs. LRU)
+├── run_simulation.py                Main comparative benchmark across 7 policies
+├── run_concurrency_benchmark.py     Multi-threaded concurrency throughput benchmark
+├── run_adaptation_analysis.py       CAR dynamic target p adaptation experiment
+├── dashboard_simulation.py          Replay engine and trace parsing helpers
+├── streamlit_app.py                 Interactive policy explorer and visualizer
+├── generate_ieee_pdf.py             Headless compiler for IEEE Conference PDF
+├── generate_pdf.py                  Headless compiler for Systems Whitepaper PDF
+├── Fast_CAR_IEEE_Conference_Paper.pdf Official 4-page IEEE Conference Paper
+├── Fast_CAR_Technical_Whitepaper.pdf Official 5-page Technical Whitepaper
+├── IEEE_RESEARCH_PAPER_FAST_CAR.md  Full Markdown text of IEEE research paper
+├── FAST_CAR_TECHNICAL_WHITEPAPER.md Full Markdown text of technical whitepaper
+├── PROJECT_TECHNICAL_REPORT.md      Detailed technical report
+├── requirements.txt                 External Python dependencies
+└── README.md                        Complete replication guide and documentation
+```
 
 ---
 
