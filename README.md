@@ -144,7 +144,7 @@ python run_adaptation_analysis.py
 ### Step 7: Launch the Interactive Web Dashboard
 Run the Streamlit-based **Cache Policy Playground** to visually inspect queue states, step through access streams, and analyze live latency:
 ```bash
-streamlit run streamlit_app.py
+python -m streamlit run streamlit_app.py
 ```
 *Automatically opens in your browser at `http://localhost:8501`.*
 
