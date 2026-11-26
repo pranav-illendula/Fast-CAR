@@ -6,6 +6,7 @@ from .car import CARCache
 from .cart import CARTCache
 from .clock2q import Clock2QCache
 from .s3fifo import S3FIFOCache
+from .sieve import SIEVECache
 
 __all__ = [
     "CachePolicy",
@@ -16,4 +17,5 @@ __all__ = [
     "CARTCache",
     "Clock2QCache",
     "S3FIFOCache",
+    "SIEVECache",
 ]

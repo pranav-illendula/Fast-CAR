@@ -9,6 +9,7 @@ from cache_simulator import (
     ClockCache,
     LRUCache,
     S3FIFOCache,
+    SIEVECache,
 )
 
 
@@ -20,6 +21,7 @@ POLICY_FACTORIES = {
     "CART": CARTCache,
     "S3-FIFO": S3FIFOCache,
     "Clock2Q+": Clock2QCache,
+    "SIEVE": SIEVECache,
 }
 
 
@@ -65,6 +67,8 @@ def resident_pages(policy) -> set:
         return set(policy.T1) | set(policy.T2)
     if isinstance(policy, (Clock2QCache, S3FIFOCache)):
         return set(policy.small) | set(policy.main)
+    if isinstance(policy, SIEVECache):
+        return {page for page, _, _ in policy.iter_queue()}
     raise TypeError(f"Unsupported cache policy: {type(policy).__name__}")
 
 
@@ -141,6 +145,12 @@ def policy_state(policy) -> List[Dict[str, str]]:
                     "Policy metadata": "small entries whose hits are filtered",
                 }
             )
+    elif isinstance(policy, SIEVECache):
+        pages = [
+            (page, f"{'hand → ' if is_hand else ''}visited={1 if visited else 0}")
+            for page, visited, is_hand in policy.iter_queue()
+        ]
+        add("SIEVE FIFO (head → tail)", pages, str)
     else:
         raise TypeError(f"Unsupported cache policy: {type(policy).__name__}")
 

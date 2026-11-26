@@ -1,16 +1,20 @@
 """Interactive, trace-driven cache replacement policy explorer."""
 from collections import Counter
 import math
+import os
+from pathlib import Path
 
 import plotly.express as px
 import streamlit as st
 
+from cache_simulator.traces import stream_industrial_trace
 from cache_simulator.workloads import (
     correlated_workload,
     loop_workload,
     scan_workload,
     zipfian_workload,
 )
+from os_engine import MemoryPressureAdapter, OSBlockCache, OSMemoryMonitor, PAGE_SIZE
 from dashboard_simulation import (
     POLICY_FACTORIES,
     compare_policies,
@@ -466,10 +470,18 @@ def render_research_guide():
         {
             "name": "Clock2Q+ · correlation-aware promotion",
             "mechanism": "A small FIFO, main clock, and ghost queue; a correlation window suppresses early promotion evidence.",
-            "tradeoff": "Targets correlated metadata bursts; this synthetic generator does not validate production metadata behavior.",
+            "tradeoff": "Targets correlated metadata bursts; includes dirty-page awareness and dynamic resizing.",
             "question": "Does window-gated promotion help on correlated references versus S3-FIFO?",
             "source": "Zhai et al., PVLDB 19(12), 2026.",
             "url": "https://doi.org/10.14778/3827998.3828002",
+        },
+        {
+            "name": "SIEVE · lock-free lazy promotion",
+            "mechanism": "A single FIFO queue with a visited bit and a sweeping eviction hand; hits only flip the bit without reordering.",
+            "tradeoff": "Achieves high multi-threaded throughput and scan resistance with minimal state.",
+            "question": "How does SIEVE's single-queue eviction compare against CAR and Clock2Q+?",
+            "source": "Zhang et al., USENIX NSDI '24.",
+            "url": "https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo",
         },
     ]
 
@@ -495,6 +507,149 @@ def render_research_guide():
     )
 
 
+def render_os_telemetry_tab(requests, cache_capacity: int, selected_policy: str):
+    st.subheader("Live OS Block Buffer Cache & Storage Telemetry")
+    st.markdown(
+        "Executes **real 4KB disk block I/O** (`os.open`, `os.lseek`, `os.read`, `os.write`, `os.fsync`) "
+        "backed by an actual file on the host filesystem, coupled with **live host OS memory telemetry** via `psutil`."
+    )
+
+    monitor = OSMemoryMonitor()
+    os_snap = monitor.snapshot()
+
+    ram_cols = st.columns(4)
+    ram_cols[0].metric("Host Total RAM", f"{os_snap['total_ram_gb']:.2f} GB")
+    ram_cols[1].metric(
+        "Host Available RAM",
+        f"{os_snap['available_ram_gb']:.2f} GB",
+        delta=f"{100.0 - os_snap['ram_used_percent']:.1f}% free",
+    )
+    ram_cols[2].metric("OS RAM Utilization", f"{os_snap['ram_used_percent']:.1f}%")
+    ram_cols[3].metric("Process RSS", f"{os_snap['process_rss_mb']:.1f} MB")
+
+    with st.container(border=True):
+        ctrl_cols = st.columns(4)
+        os_policy = ctrl_cols[0].selectbox(
+            "OS Buffer Policy",
+            list(POLICY_FACTORIES.keys()),
+            index=list(POLICY_FACTORIES.keys()).index(selected_policy),
+            key="os_policy_select",
+        )
+        write_ratio = ctrl_cols[1].slider(
+            "Write I/O Ratio (%)", min_value=0, max_value=100, value=25, step=5
+        )
+        max_ops = ctrl_cols[2].slider(
+            "I/O Operations to Execute", min_value=100, max_value=5000, value=1000, step=100
+        )
+        pressure_sim = ctrl_cols[3].slider(
+            "Memory Pressure Threshold (%)", min_value=50, max_value=99, value=85, step=1
+        )
+
+        uploaded_ind = st.file_uploader(
+            "Optional Industrial Trace (SNIA IOTTA MSR Cambridge / LibCacheSim)",
+            type=["csv", "txt", "trace"],
+            key="industrial_trace_upload",
+        )
+
+        run_btn = st.button("▶ Run Real OS Block Cache Workload", type="primary")
+
+    if run_btn:
+        backing_path = Path("results") / "os_backing_store.bin"
+        if backing_path.exists():
+            try:
+                backing_path.unlink()
+            except OSError:
+                pass
+
+        with OSBlockCache(
+            backing_file=backing_path,
+            capacity_pages=cache_capacity,
+            policy_name=os_policy,
+        ) as block_cache:
+            adapter = MemoryPressureAdapter(
+                cache=block_cache,
+                min_capacity=max(2, cache_capacity // 4),
+                max_capacity=cache_capacity * 2,
+                high_pressure_pct=float(pressure_sim),
+            )
+
+            if uploaded_ind is not None:
+                text_lines = uploaded_ind.getvalue().decode("utf-8", errors="replace").splitlines()
+                trace_iter = list(stream_industrial_trace(text_lines, max_requests=max_ops))
+            else:
+                # Derive read/write block requests from active workload
+                trace_iter = []
+                for idx, page_id in enumerate(requests[:max_ops]):
+                    is_w = ((idx * 37 + page_id) % 100) < write_ratio
+                    trace_iter.append((abs(int(page_id)) % 2048, is_w))
+
+            payload = b"FASTCAR_OS_4KB_PAGE_BLOCK_" * 16
+            payload_padded = (payload * (PAGE_SIZE // len(payload) + 1))[:PAGE_SIZE]
+
+            for idx, item in enumerate(trace_iter):
+                if hasattr(item, "block_id"):
+                    blk, is_w = abs(item.block_id) % 4096, item.is_write
+                else:
+                    blk, is_w = item
+
+                if is_w:
+                    block_cache.write_block(blk, payload_padded)
+                else:
+                    block_cache.read_block(blk)
+
+                if idx > 0 and idx % max(50, max_ops // 10) == 0:
+                    adapter.check_and_adapt()
+
+            flushed_final = block_cache.flush()
+            stats = block_cache.telemetry()
+            pressure_history = adapter.history
+
+        st.success(
+            f"Completed {stats['requests']:,} real OS block operations on `{stats['backing_file']}` "
+            f"(final flush: {flushed_final} dirty pages synced via `os.fsync`)."
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("OS Buffer Hit Ratio", f"{stats['hit_ratio']:.2f}%")
+        m2.metric("Disk Reads (misses)", f"{stats['disk_reads']:,}")
+        m3.metric("Disk Writes + fsync()", f"{stats['disk_writes']:,} / {stats['fsync_calls']:,}")
+        m4.metric("Write Amplification", f"{stats['write_amplification']:.3f}x")
+
+        l1, l2, l3, l4 = st.columns(4)
+        l1.metric("Avg Read Latency", f"{stats['avg_read_latency_ms']:.4f} ms")
+        l2.metric("Avg Write Latency", f"{stats['avg_write_latency_ms']:.4f} ms")
+        l3.metric("Avg Flush/fsync Latency", f"{stats['avg_flush_latency_ms']:.4f} ms")
+        l4.metric("Dirty Eviction Writebacks", f"{stats['dirty_writebacks']:,}")
+
+        io_events = [e for e in stats["recent_io_events"] if "latency_ms" in e]
+        if io_events:
+            fig_lat = px.line(
+                io_events,
+                y="latency_ms",
+                color="op",
+                title="Recent OS Block I/O Latency (ms)",
+                labels={"index": "Operation #", "latency_ms": "Latency (ms)"},
+            )
+            st.plotly_chart(fig_lat, use_container_width=True)
+
+        if pressure_history:
+            st.markdown("#### OS Memory Pressure Adaptation Log")
+            st.dataframe(
+                [
+                    {
+                        "Action": h["action"],
+                        "OS RAM Used (%)": f"{h['ram_used_percent']:.1f}%",
+                        "Old Capacity (pages)": h["old_capacity"],
+                        "New Capacity (pages)": h["new_capacity"],
+                        "Dirty Pages Flushed": h["flushed_dirty_pages"],
+                    }
+                    for h in pressure_history
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
 requests, cache_capacity, selected_policy, trace_label = build_trace()
 unique_pages = len(set(requests))
 
@@ -502,7 +657,7 @@ st.markdown(
     f"""
     <div class="hero">
       <h1>Cache Policy Playground</h1>
-      <p>Watch replacement decisions unfold, then compare seven policies on the same trace.</p>
+      <p>Watch replacement decisions unfold, compare policies, and run live OS block I/O telemetry.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -514,12 +669,18 @@ summary_columns[1].metric("Requests", f"{len(requests):,}")
 summary_columns[2].metric("Unique pages", f"{unique_pages:,}")
 summary_columns[3].metric("Cache size", f"{cache_capacity:,} pages")
 st.info(
-    "Controlled simulation only: page IDs are requests, and a hit rate is not a "
-    "production latency or paper-reproduction result."
+    "Simulation tabs model page IDs in memory; the **OS Block Cache & Storage Telemetry** tab "
+    "executes real 4KB disk I/O with `os.fsync()` and live `psutil` OS memory telemetry."
 )
 
-replay_tab, compare_tab, workload_tab, research_tab = st.tabs(
-    ["▶ Live replay", "⇄ Compare policies", "◉ Workload", "▤ Research guide"]
+replay_tab, compare_tab, workload_tab, os_tab, research_tab = st.tabs(
+    [
+        "▶ Live replay",
+        "⇄ Compare policies",
+        "◉ Workload",
+        "⚙ OS Block Cache & Storage Telemetry",
+        "▤ Research guide",
+    ]
 )
 with replay_tab:
     render_replay(requests, cache_capacity, selected_policy)
@@ -527,5 +688,7 @@ with compare_tab:
     render_comparison(requests, cache_capacity)
 with workload_tab:
     render_workload(requests)
+with os_tab:
+    render_os_telemetry_tab(requests, cache_capacity, selected_policy)
 with research_tab:
     render_research_guide()

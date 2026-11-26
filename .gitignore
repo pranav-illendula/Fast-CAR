@@ -27,3 +27,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Generated OS backing store files
+results/*.bin

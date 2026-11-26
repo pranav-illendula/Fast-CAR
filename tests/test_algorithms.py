@@ -10,6 +10,7 @@ from cache_simulator import (
     CARTCache,
     Clock2QCache,
     S3FIFOCache,
+    SIEVECache,
 )
 from cache_simulator.workloads import correlated_workload
 
@@ -224,6 +225,53 @@ class TestCacheAlgorithms(unittest.TestCase):
             self.assertEqual(burst[0], burst[1])
             self.assertEqual(burst[2], burst[3])
             self.assertEqual((burst[0] - 1) // 2, (burst[2] - 1) // 2)
+
+    def test_sieve_basic_and_invariants(self):
+        cache = SIEVECache(capacity=3)
+        self.assertFalse(cache.access(1))
+        self.assertFalse(cache.access(2))
+        self.assertFalse(cache.access(3))
+        self.assertEqual(len(cache), 3)
+
+        # Hit on 1 sets visited=True without reordering
+        self.assertTrue(cache.access(1))
+        # Miss on 4 sweeps from tail (1): clears 1's visited bit, evicts 2
+        self.assertFalse(cache.access(4))
+        self.assertIn(1, cache)
+        self.assertNotIn(2, cache)
+        self.assertIn(3, cache)
+        self.assertIn(4, cache)
+
+        # Resize shrinks cache
+        evicted = cache.resize(2)
+        self.assertEqual(len(cache), 2)
+        self.assertEqual(len(evicted), 1)
+
+    def test_clock2q_dirty_awareness_and_resize(self):
+        cache = Clock2QCache(capacity=10)
+        # Access each page twice (with capacity=10, correlation_window=0) to promote into main
+        for p in range(1, 12):
+            cache.access(p)
+            cache.access(p)
+        # Mark one main page dirty
+        main_pages = list(cache.main.keys())
+        self.assertGreaterEqual(len(main_pages), 2)
+        dirty_page = main_pages[0]
+        clean_page = main_pages[1]
+        cache.mark_dirty(dirty_page)
+        self.assertTrue(cache.is_dirty(dirty_page))
+        self.assertFalse(cache.is_dirty(clean_page))
+
+        # Trigger eviction in main: clean page should be evicted before dirty page
+        cache._evict_main()
+        self.assertNotIn(clean_page, cache.main)
+        self.assertIn(dirty_page, cache.main)
+        self.assertGreaterEqual(cache.clean_evictions, 1)
+
+        # Resize down returns evicted events
+        events = cache.resize(4)
+        self.assertLessEqual(len(cache), 4)
+        self.assertTrue(len(events) >= 1)
 
 
 if __name__ == "__main__":
